@@ -6,3 +6,6 @@
 - Saw that the original list content service function in server.c has the same problem as the list users service. Should take a similar approach to remedy the situation.
 - Saw that the original send_users_list function in server.c only works when there are less than 10 users to list. This is due to how the number of users is sent to the client. Currently a single character is sent and that's how it's designed to handle the case. For class that was fine, but will need to look into sending a string or finding a different method of sending the list over to the client that doesn't rely on sending the number of users to send first.
 - In the send_users_list function **the original code uses strcpy to write the ip address and port of a user. We should consider changing to snprintf as a safer alternative.**
+
+2026-12-4
+- Saw that the send_user_content function in server.c has the same problems as the send_users_list. Solutions for one could be applied to the other.

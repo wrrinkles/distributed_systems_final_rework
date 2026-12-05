@@ -373,6 +373,7 @@ void send_users_list(int newsd) {
     char user_count_to_send = '0' + user_count;   // Convert the integer to a character
     if (send(newsd, &user_count_to_send, sizeof(user_count_to_send), 0) == -1) {
         perror("send");
+        closedir(dir);
         return;
     }
 
@@ -465,4 +466,506 @@ void send_users_list(int newsd) {
 
     // Close the directory
     closedir(dir);
+}
+
+void send_user_content(int newsd, char *target_user) {
+    // Define a path for the target user's directory
+    char target_user_dir[10 + 256];
+    sprintf(target_user_dir, "./users/%s", target_user);
+
+    // Open the target user's directory
+    DIR *dir = opendir(target_user_dir);
+    if (dir == NULL) {
+        perror("opendir");
+        return;
+    }
+
+    // Count the number of files in the target user's directory
+    int file_count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        // Skip the "." and ".." entries
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        file_count++;
+    }
+
+    // Send the number of files to the client so that it knows how many filenames to expect
+    // TODO: Same problem as in send_users_list. Consider changing this approach.
+    char file_count_to_send = '0' + file_count;   // Convert the integer to a character
+    if (send(newsd, &file_count_to_send, sizeof(file_count_to_send), 0) == -1) {
+        perror("send");
+        closedir(dir);
+        return;
+    }
+
+    // Reset the directory stream to the beginning
+    rewinddir(dir);
+
+    // Send the filenames of the target user's files to the client
+    while ((entry = readdir(dir)) != NULL) {
+        // Skip the "." and ".." entries
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        // Define the path for the target user's file
+        char target_user_file[sizeof(target_user_dir) + 256];
+        sprintf(target_user_file, "%s/%s", target_user_dir, entry->d_name);
+
+        // Attempt to open the target user's file
+        FILE *file = fopen(target_user_file, "r");
+        if (file == NULL) {
+            perror("Error opening target user's file");
+            closedir(dir);
+            return;
+        } else {
+            // Read the content of the target user's file
+            char file_content[256];  // Assuming the file content will not exceed 256 bytes; consider dynamically allocating memory for larger files later
+            size_t bytes_read = fread(file_content, sizeof(char), sizeof(file_content), file);
+            if (bytes_read > 0) {
+                // Ensure the content is null-terminated
+                file_content[bytes_read] = '\0';
+
+                // Send the filename to the client
+                if (sendMessage(newsd, entry->d_name, strlen(entry->d_name) + 1) == -1) {
+                    perror("sendMessage");
+                    fclose(file);
+                    closedir(dir);
+                    return;
+                }
+
+                // Send the file content to the client
+                if (sendMessage(newsd, file_content, bytes_read + 1) == -1) {
+                    perror("sendMessage");
+                    fclose(file);
+                    closedir(dir);
+                    return;
+                }
+            } else {
+                perror("Error reading from target user's file");
+                fclose(file);
+                closedir(dir);
+                return;
+            }
+
+            // Close the file after reading
+            fclose(file);
+        }
+    }
+
+    // Close the directory
+    closedir(dir);
+}
+
+// TODO: Finish RCP functions
+// ========== RPC FUNCTIONS ==========
+
+
+// ========== THREAD MANAGEMENT FUNCTIONS ==========
+void* handle_client(void *arg) {
+    // Lock the mutex to ensure exclusive access to users directory (critical section)
+    pthread_mutex_lock(&mutex_message);
+
+    // Cast the argument to an integer pointer and dereference it to get the socket descriptor
+    int newsd = *((int *)arg);
+
+    // Define a variable to hold the result of the service call
+    int res;
+
+    // Define a buffer to hold the results of the list content service
+    char list_content_results[256];
+
+    // Define a buffer to hold the received message
+    char service[16];
+
+    // Read the service name from the client
+    if (readLine(newsd, service, sizeof(service)) == -1) {
+        // Return an error if the service name could not be read
+        perror("readLine");
+
+        // Wake up any waiting threads before returning
+        message_not_copied = 0;
+        pthread_cond_signal(&cond_message);
+        pthread_mutex_unlock(&mutex_message);
+
+        // Return NULL to indicate that the thread has finished execution
+        pthread_exit(NULL);
+    }
+
+    // Update the interface for the user
+    printf("OPERATION FROM USER\n");
+
+    // Call the appropriate service based on the received service name
+    if (strcmp(service, "REGISTER") == 0) {     // Handle the REGISTER service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Call the s_register function to register the user
+                res = s_register(username);
+                
+                // Call the rpc1 function to log the operation
+                rpc1(username, service, datetime);
+            } else {
+                perror("readLine");
+                res = 2;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 2;   // Error reading datetime
+        }
+
+    } else if (strcmp(service, "UNREGISTER") == 0) {   // Handle the UNREGISTER service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Call the s_unregister function to unregister the user
+                res = s_unregister(username);
+
+                // Call the rpc1 function to log the operation
+                rpc1(username, service, datetime);
+            } else {
+                perror("readLine");
+                res = 2;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 2;   // Error reading datetime
+        }
+
+    } else if (strcmp(service, "CONNECT") == 0) {      // Handle the CONNECT service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Read the client IP from the client
+                char client_ip[16];
+
+                if (readLine(newsd, client_ip, sizeof(client_ip)) != -1) {
+                    // Read the client port from the client
+                    char client_port[6];
+
+                    if (readLine(newsd, client_port, sizeof(client_port)) != -1) {
+                        // Call the s_connect function to connect the user
+                        res = s_connect(username, client_ip, client_port);
+
+                        // Call the rpc1 function to log the operation
+                        rpc1(username, service, datetime);
+                    } else {
+                        perror("readLine");
+                        res = 2;   // Error reading client port
+                    }
+                } else {
+                    perror("readLine");
+                    res = 2;   // Error reading client IP
+                }
+            } else {
+                perror("readLine");
+                res = 2;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 2;   // Error reading datetime
+        }
+
+    } else if (strcmp(service, "DISCONNECT") == 0) {   // Handle the DISCONNECT service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Call the s_disconnect function to disconnect the user
+                res = s_disconnect(username);
+
+                // Call the rpc1 function to log the operation
+                rpc1(username, service, datetime);
+            } else {
+                perror("readLine");
+                res = 2;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 2;   // Error reading datetime
+        }
+    
+    } else if (strcmp(service, "PUBLISH") == 0) {      // Handle the PUBLISH service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Read the filename from the client
+                char filename[256];
+
+                if (readLine(newsd, filename, sizeof(filename)) != -1) {
+                    // Read the file content from the client
+                    char file_content[256];
+
+                    if (readLine(newsd, file_content, sizeof(file_content)) != -1) {
+                        // Call the s_publish function to publish the file
+                        res = s_publish(username, filename, file_content);
+
+                        // Call the rpc2 function to log the operation
+                        rpc2(username, filename, service, datetime);
+                    } else {
+                        perror("readLine");
+                        res = 4;   // Error reading file content
+                    }
+                } else {
+                    perror("readLine");
+                    res = 4;   // Error reading filename
+                }
+            } else {
+                perror("readLine");
+                res = 4;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 4;   // Error reading datetime
+        }
+
+    } else if (strcmp(service, "DELETE") == 0) {       // Handle the DELETE service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Read the filename from the client
+                char filename[256];
+
+                if (readLine(newsd, filename, sizeof(filename)) != -1) {
+                    // Call the s_delete function to delete the file
+                    res = s_delete(username, filename);
+
+                    // Call the rpc2 function to log the operation
+                    rpc2(username, filename, service, datetime);
+                } else {
+                    perror("readLine");
+                    res = 4;   // Error reading filename
+                }
+            } else {
+                perror("readLine");
+                res = 4;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 4;   // Error reading datetime
+        }
+
+    } else if (strcmp(service, "LIST_USERS") == 0) {   // Handle the LIST_USERS service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Call the s_list_users function to list the users
+                res = s_list_users(username);
+
+                // Call the rpc1 function to log the operation
+                rpc1(username, service, datetime);
+            } else {
+                perror("readLine");
+                res = 4;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 4;   // Error reading datetime
+        }
+    
+    } else if (strcmp(service, "LIST_CONTENT") == 0) { // Handle the LIST_CONTENT service
+        // Read the datetime from the client
+        char datetime[20];
+
+        if (readLine(newsd, datetime, sizeof(datetime)) != -1) {
+            // Read the username from the client
+            char username[256];
+
+            if (readLine(newsd, username, sizeof(username)) != -1) {
+                // Read the target username from the client
+                char target_user[256];
+
+                if (readLine(newsd, target_user, sizeof(target_user)) != -1) {
+                    // Call the s_list_content function to list the content of the target user
+                    res = s_list_content(username, target_user);
+
+                    // Call the rpc1 function to log the operation
+                    rpc1(username, service, datetime);
+
+                    // If the operation was successful, copy the target username to the list_content_results buffer
+                    if (res == 0) {
+                        strcpy(list_content_results, target_user);
+                    }
+
+                } else {
+                    perror("readLine");
+                    res = 4;   // Error reading target username
+                }
+            } else {
+                perror("readLine");
+                res = 4;   // Error reading username
+            }
+        } else {
+            perror("readLine");
+            res = 4;   // Error reading datetime
+        }
+    }
+
+    // Send the result of the service call back to the client
+    char service_res = '0' + res;   // Convert the integer result to a character
+    if (sendMessage(newsd, &service_res, sizeof(service_res)) == -1) {
+        // Return an error if the result could not be sent
+        perror("sendMessage");
+
+        // Wake up any waiting threads before returning
+        message_not_copied = 0;
+        pthread_cond_signal(&cond_message);
+        pthread_mutex_unlock(&mutex_message);
+
+        // Return NULL to indicate that the thread has finished execution
+        pthread_exit(NULL);
+    }
+
+    // If the service was LIST_USERS or LIST_CONTENT and was successful, send the appropriate data back to the client
+    if (res == 0) {
+        if (strcmp(service, "LIST_USERS") == 0) {
+            send_users_list(newsd);
+        } else if (strcmp(service, "LIST_CONTENT") == 0) {
+            send_user_content(newsd, list_content_results);
+        }
+    }
+
+    // Wake up any waiting threads before returning
+    message_not_copied = 0;
+    pthread_cond_signal(&cond_message);
+    pthread_mutex_unlock(&mutex_message);
+
+    // Return NULL to indicate that the thread has finished execution
+    pthread_exit(NULL);
+}
+
+// ========== MAIN ==========
+int main(int argc, char*argv[]) {
+    // Define variables and structures necessary for sockets
+    int sd;
+    int newsd;
+    int val;
+    int err;
+    socklen_t size;
+    struct sockaddr_in server_addr, client_addr;
+
+    // Validate arguments
+    if (argc != 3) {
+        perror("Usage: ./server -p <port>\nExample: ./server -p 8080");
+        exit(1);
+    }
+
+    // Define server port
+    int server_port = atoi(argv[2]);
+
+    // Create socket
+    sd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sd < 0) {
+        perror("socket error");
+        exit(1);
+    }
+
+    // Socket configurations
+    val = 1;
+    err = setsockopt(sd, SOL_SOCKET, SO_REUSEADDR, (char *) &val, sizeof(int));
+    if (err < 0) {
+        perror("setsockopt");
+        exit(1);
+    }
+
+    // Define server address
+    bzero((char *)&server_addr, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(server_port);
+    server_addr.sin_addr.s_addr = inet_addr("127.0.0.1");   // Default IP address for localhost
+
+    // Bind socket
+    err = bind(sd, (const struct sockaddr *)&server_addr, sizeof(server_addr));
+    if (err < 0) {
+        perror("bind");
+        exit(1);
+    }
+
+    // Listen for incoming connections
+    err = listen(sd, SOMAXCONN);
+    if (err < 0) {
+        perror("listen");
+        exit(1);
+    }
+
+    size = sizeof(client_addr);
+
+    // Define thread variables and their attributes
+    pthread_t thread_id;
+    pthread_attr_t t_attr;
+    pthread_mutex_init(&mutex_message, NULL);
+    pthread_cond_init(&cond_message, NULL);
+    pthread_attr_init(&t_attr);
+    pthread_attr_setdetachstate(&t_attr, PTHREAD_CREATE_DETACHED);
+
+    // Update user interface
+    printf("s> Init server %s:%d\n", inet_ntoa(server_addr.sin_addr), ntohs(server_addr.sin_port));
+
+    // Catch petitions from clients
+    while (1) {
+        // Update user interface
+        printf("s> ");
+
+        // Accept incoming connection
+        newsd = accept(sd, (struct sockaddr *)&client_addr, (socklen_t *)&size);
+
+        // If a connection fails, the server continues to listen for connections from clients
+        if (newsd < 0) {
+            perror("accept");
+        } else {
+            // On success, we launch a thread that will be responsible for handling the client's request
+            if (pthread_create(&thread_id, &t_attr, (void *)handle_client, (void *)&newsd) == 0) {
+                // We wait for the thread to copy the message
+                pthread_mutex_lock(&mutex_message);
+                while (message_not_copied) {
+                    pthread_cond_wait(&cond_message, &mutex_message);
+                }
+                message_not_copied = 1;
+                pthread_mutex_unlock(&mutex_message);
+            }
+        }
+
+        // Close new socket descriptor
+        close(newsd);
+    }
+    
+    // Close socket descriptor and finish
+    close(sd);
+    return 0;
 }
